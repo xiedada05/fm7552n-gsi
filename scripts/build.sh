@@ -58,7 +58,7 @@ fi
 [ -n "${CLANGXX:-}" ] && [ -x "$CLANGXX" ] || die "aarch64-linux-android26-clang++ not found in $NDK_HOME"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
-rm -rf "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing,module}
+rm -rf "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing,module,jack-module}
 mkdir -p "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing}
 
 # ---------------------------------------------------------------------------
@@ -201,19 +201,32 @@ cp "$ROOT/module/service.sh" "$STAGE/service.sh"
 sed "s/@FM_SIGNER_HEX@/$SIGNER_HEX/" "$ROOT/module/customize.sh.in" > "$STAGE/customize.sh"
 chmod 0755 "$STAGE/service.sh" "$STAGE/customize.sh"
 
+# Companion module: enable the GSI devinputjack overlay so the 3.5mm
+# headset switch input device is used for wired-headset detection.
+log "Staging 3.5mm jack detection module"
+JACK_STAGE="$BUILD_DIR/jack-module"
+mkdir -p "$JACK_STAGE"
+cp "$ROOT/jack-module/module.prop" "$JACK_STAGE/module.prop"
+cp "$ROOT/jack-module/system.prop" "$JACK_STAGE/system.prop"
+
 # ---------------------------------------------------------------------------
 # Outputs
 # ---------------------------------------------------------------------------
-rm -f "$DIST_DIR/fm7552n-gsi.zip" "$DIST_DIR/FMRadio.apk" "$DIST_DIR/libfmjni.so" "$DIST_DIR/SHA256SUMS"
+rm -f "$DIST_DIR/fm7552n-gsi.zip" "$DIST_DIR/fm7552n-3.5mm-jack.zip" \
+      "$DIST_DIR/FMRadio.apk" "$DIST_DIR/libfmjni.so" "$DIST_DIR/SHA256SUMS"
 (
     cd "$STAGE"
     zip -q -r -X "$DIST_DIR/fm7552n-gsi.zip" module.prop service.sh customize.sh system
+)
+(
+    cd "$JACK_STAGE"
+    zip -q -r -X "$DIST_DIR/fm7552n-3.5mm-jack.zip" module.prop system.prop
 )
 cp "$BUILD_DIR/FMRadio.apk" "$DIST_DIR/FMRadio.apk"
 cp "$STAGE/system/priv-app/FMRadio/lib/arm64/libfmjni.so" "$DIST_DIR/libfmjni.so"
 (
     cd "$DIST_DIR"
-    sha256sum fm7552n-gsi.zip FMRadio.apk libfmjni.so > SHA256SUMS
+    sha256sum fm7552n-gsi.zip fm7552n-3.5mm-jack.zip FMRadio.apk libfmjni.so > SHA256SUMS
 )
 
 log "Done. Outputs in $DIST_DIR:"

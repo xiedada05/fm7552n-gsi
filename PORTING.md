@@ -46,8 +46,10 @@
 ### 2.3 3.5mm 耳机 / 天线
 
 - App 的 `FmUtils` 检查 `ro.vendor.builtin_fm_antenna_support`；该属性不为 `1` 时要求 `AudioManager.isWiredHeadsetOn()` 为真。
-- 本机没有内置 FM 天线，必须插耳机。当前 GSI 配置下 3.5mm 检测已经正常工作（`setWiredDeviceConnectionState type:8 sink name:h2w` 出现，输入设备 `sprdphone-sc2730 Headset Jack` 存在）。
-- 本模块保留原版天线判断，不再强制绕过耳机检测。
+- 本机没有内置 FM 天线，必须插耳机。
+- 初始状态下内核 HDST9620 能检测插拔并创建 input switch 设备 `sprdphone-sc2730 Headset Jack`（`/dev/input/event2`，`SW_HEADPHONE_INSERT` / `SW_MICROPHONE_INSERT`），但 Android 15 GSI 的 `config_useDevInputEventForAudioJack` 默认是 `false`，`WiredAccessoryManager` 不使用 input switch 事件，导致 `AudioManager.isWiredHeadsetOn()` 恒为 `false`、FMRadio 报 `earphone is not ready`。
+- **修复**：本仓库附赠独立 Magisk 模块 `fm7552n-3.5mm-jack.zip`（id `zte7552n_jack_gsi`），仅通过 `system.prop` 设置 `persist.sys.overlay.devinputjack=true`，启用 GSI 预置的 PHH overlay `me.phh.treble.overlay.devinputjack`，把 `config_useDevInputEventForAudioJack` 覆盖为 `true`。修复后 `dumpsys audio` 出现 `type:8 sink name:h2w` / `Active communication device: type=headphone addr=h2w`，3 节与 4 节耳机均能正确识别。
+- FM 模块保留原版天线判断，不绕过耳机检测；两个模块互相独立，可单独安装/卸载。详细根因、验证命令、回滚和定制 ROM 集成方式见 [JACK-DETECTION.md](JACK-DETECTION.md)。
 
 ## 3. 整体架构
 
@@ -345,7 +347,7 @@ adb push fmtest /data/local/tmp/ && adb shell 'chmod 755 /data/local/tmp/fmtest 
 4. **/dev/fm 权限**：ROM 的 ueventd/init 规则里把 `/dev/fm` 设为 `0666`，或让 system_app 所属组可读写；stock vendor 的 `/vendor/etc/ueventd.rc` 是 `media:media 0660`，否则 App 打不开节点。
 5. **SELinux**：确认 vendor 策略允许 `system_app` 访问 `fm_device`（stock 7552N 已允许）。平台签名后不需要改 `plat_mac_permissions.xml`。
 6. **音频 HAL 参数**：JNI 依赖展锐音频 HAL 的 `handleFm`、`fm_record`、`FM_mute`、`AudioFmPreStop` 参数；若换 ROM 的音频 HAL 不同，需要适配 `setAudioParameters()` 的参数串。
-7. **天线**：确保 `ro.vendor.builtin_fm_antenna_support` 不为 `1`（本机无内置天线）且 3.5mm 检测正常，FmUtils 会要求插入耳机。
+7. **天线与 3.5mm 检测**：确保 `ro.vendor.builtin_fm_antenna_support` 不为 `1`（本机无内置天线），FmUtils 会要求插入耳机；同时必须在 ROM 中启用 input switch 耳机检测——在设备/产品 overlay 中设置 `android:bool/config_useDevInputEventForAudioJack=true`（或保留 PHH GSI 的 `devinputjack` overlay 并在首次开机设置 `persist.sys.overlay.devinputjack=true`）。否则即使内核 HDST9620 能检测耳机，`AudioManager.isWiredHeadsetOn()` 仍为 false，FMRadio 无法上电。详见 [JACK-DETECTION.md](JACK-DETECTION.md)。
 8. **板级配置**：保留 `/odm/firmware/fm_board_config.ini`；默认 `Seek_ch_th=2400` 即可，无需为搜台数量盲目降低阈值，先确认 `libfmjni.cpp` 中每次 seek 之间的等待时间。
 9. **RDS / 立体声控制**：如需在 ROM 中补齐 RDS 与立体声控制，可基于 `libfmjni.cpp` 的 `fm_rds_data` 结构继续实现，并用 `tools/` 里的测试程序在真实 RDS 电台环境验证。
 
@@ -354,3 +356,4 @@ adb push fmtest /data/local/tmp/ && adb shell 'chmod 755 /data/local/tmp/fmtest 
 - LineageOS FMRadio：https://github.com/LineageOS/android_packages_apps_FMRadio （lineage-22.2）
 - 展锐 marlin3 FM 驱动（仅用于核对 ABI）：`kernel_modules/kernel5.4/wcn/fm/driver/fm_sdio/`、`fm_rf_marlin3.c`、`fmdrv_main.c`
 - 展锐 FM 用户指南中关于 `fm_board_config.ini` 的 ini 参数说明（搜台少/假台涉及 `Seek_ch_th`、`Pdp_th` 等）
+- 3.5mm 耳机插孔检测：见 [JACK-DETECTION.md](JACK-DETECTION.md)（HDST9620 input switch + `config_useDevInputEventForAudioJack` + `devinputjack` overlay）

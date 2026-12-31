@@ -1,0 +1,6 @@
+id=zte7552n_jack_gsi
+name=ZTE 7552N 3.5mm Jack Detection
+version=v1.0
+versionCode=1
+author=OpenCode
+description=Enable the GSI devinputjack overlay for the ZTE 7552N wired headset input switch.

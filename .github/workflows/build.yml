@@ -62,6 +62,7 @@ jobs:
         with:
           files: |
             dist/fm7552n-gsi.zip
+            dist/fm7552n-3.5mm-jack.zip
             dist/FMRadio.apk
             dist/libfmjni.so
             dist/SHA256SUMS
