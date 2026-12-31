@@ -1,0 +1,64 @@
+diff --git a/res/layout/favorite_gridview_item.xml b/res/layout/favorite_gridview_item.xml
+index 7cfd16b..6bc091d 100644
+--- a/res/layout/favorite_gridview_item.xml
++++ b/res/layout/favorite_gridview_item.xml
+@@ -15,7 +15,7 @@
+      limitations under the License.
+ -->
+ 
+-<androidx.cardview.widget.CardView xmlns:android="http://schemas.android.com/apk/res/android"
++<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     android:id="@+id/card_view"
+     android:layout_width="wrap_content"
+     android:layout_height="88dip"
+@@ -88,4 +88,4 @@
+             android:textSize="12dip" />
+     </RelativeLayout>
+ 
+-</androidx.cardview.widget.CardView>
++</FrameLayout>
+diff --git a/src/com/android/fmradio/FmService.java b/src/com/android/fmradio/FmService.java
+index 4025310..53201a8 100644
+--- a/src/com/android/fmradio/FmService.java
++++ b/src/com/android/fmradio/FmService.java
+@@ -512,7 +512,30 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+         mIsRender = false;
+         // HACK: Set volume to 0 to squelch any output between the call to
+         // stopRender and the render thread calling AudioTrack.stop
+-        mAudioTrack.setVolume(0.0f);
++        if (mAudioTrack != null) {
++            try {
++                mAudioTrack.setVolume(0.0f);
++                // Flush/stop synchronously as well. The render thread may be
++                // blocked in AudioRecord.read(), and waiting for it can leave
++                // stale FM capture data looping in the output buffer.
++                if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
++                    mAudioTrack.pause();
++                    mAudioTrack.flush();
++                    mAudioTrack.stop();
++                }
++            } catch (IllegalStateException e) {
++                Log.w(TAG, "stopRender: stop AudioTrack failed", e);
++            }
++        }
++        if (mAudioRecord != null) {
++            try {
++                if (mAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
++                    mAudioRecord.stop();
++                }
++            } catch (IllegalStateException e) {
++                Log.w(TAG, "stopRender: stop AudioRecord failed", e);
++            }
++        }
+     }
+ 
+     private synchronized void createRenderThread() {
+@@ -540,7 +563,7 @@ public class FmService extends Service implements FmRecorder.OnRecorderStateChan
+     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
+     private static final int RECORD_BUF_SIZE = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+             CHANNEL_CONFIG, AUDIO_FORMAT);
+-    private boolean mIsRender = false;
++    private volatile boolean mIsRender = false;
+ 
+     AudioDevicePort mAudioSource = null;
+     AudioDevicePort mAudioSink = null;

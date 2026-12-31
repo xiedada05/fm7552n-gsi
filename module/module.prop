@@ -1,0 +1,6 @@
+id=fm7552n_gsi
+name=ZTE 7552N FMRadio for GSI
+version=v1.1-sprd
+versionCode=2
+author=opencode
+description=LineageOS FMRadio + Unisoc Marlin3 (sprd_fm) libfmjni for ZTE 7552N on LineageOS GSI 22.2. Requires CorePatch (signature + shared-user bypass). Headset must be plugged in as FM antenna.

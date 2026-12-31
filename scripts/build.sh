@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build the FMRadio APK, libfmjni.so and the Magisk module from source.
+#
+# Inputs (environment variables):
+#   ANDROID_SDK_ROOT / ANDROID_HOME   Android SDK root (required)
+#   ANDROID_NDK_HOME                  NDK root (default: $SDK/ndk/26.1.10909125)
+#   BUILD_DIR                         scratch dir (default: <repo>/build)
+#   DIST_DIR                          output dir (default: <repo>/dist)
+#   FMRADIO_REPO / FMRADIO_REF        upstream LineageOS FMRadio source
+#   FM_KEYSTORE                       path to a PKCS12/JKS keystore, or
+#   FM_KEYSTORE_BASE64                base64-encoded keystore (CI secret)
+#   FM_KEYSTORE_PASSWORD              keystore password (required with above)
+#   FM_KEY_ALIAS                      key alias (default: fm)
+#   FM_KEY_PASSWORD                   key password (default: keystore password)
+#
+# If no keystore is supplied, an ephemeral key is generated for this build.
+# module/customize.sh.in is rendered with the matching certificate, so the
+# resulting module is always self-consistent.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+DIST_DIR="${DIST_DIR:-$ROOT/dist}"
+FMRADIO_REPO="${FMRADIO_REPO:-https://github.com/LineageOS/android_packages_apps_FMRadio.git}"
+FMRADIO_REF="${FMRADIO_REF:-2aff74f96daa9461281534329d75234ba2418a69}"
+FMRADIO_BRANCH="${FMRADIO_BRANCH:-lineage-22.2}"
+ANDROID_API="${ANDROID_API:-35}"
+BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
+NDK_VERSION="${NDK_VERSION:-26.1.10909125}"
+
+log() { printf '[build] %s\n' "$*"; }
+die() { printf '[build] ERROR: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
+
+for t in git javac keytool jar zip base64 od openssl sed find sort tr sha256sum; do
+    need "$t"
+done
+
+SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+[ -n "$SDK_ROOT" ] || die "ANDROID_SDK_ROOT / ANDROID_HOME is not set"
+ANDROID_JAR="$SDK_ROOT/platforms/android-$ANDROID_API/android.jar"
+BUILD_TOOLS="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
+NDK_HOME="${ANDROID_NDK_HOME:-$SDK_ROOT/ndk/$NDK_VERSION}"
+
+[ -f "$ANDROID_JAR" ] || die "missing $ANDROID_JAR"
+for t in aapt2 d8 zipalign apksigner; do
+    [ -e "$BUILD_TOOLS/$t" ] || die "missing $BUILD_TOOLS/$t"
+done
+[ -d "$NDK_HOME" ] || die "missing NDK at $NDK_HOME (set ANDROID_NDK_HOME)"
+
+CLANGXX="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+if [ ! -x "$CLANGXX" ]; then
+    CLANGXX="$(find "$NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 \
+        -name 'aarch64-linux-android26-clang++' -print -quit 2>/dev/null || true)"
+fi
+[ -n "${CLANGXX:-}" ] && [ -x "$CLANGXX" ] || die "aarch64-linux-android26-clang++ not found in $NDK_HOME"
+
+mkdir -p "$BUILD_DIR" "$DIST_DIR"
+rm -rf "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing,module}
+mkdir -p "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing}
+
+# ---------------------------------------------------------------------------
+# Signing key
+# ---------------------------------------------------------------------------
+KEYSTORE="${FM_KEYSTORE:-}"
+KEY_ALIAS="${FM_KEY_ALIAS:-fm}"
+if [ -n "${FM_KEYSTORE_BASE64:-}" ]; then
+    log "Using keystore from FM_KEYSTORE_BASE64"
+    printf '%s' "$FM_KEYSTORE_BASE64" | base64 -d > "$BUILD_DIR/signing/fm.keystore"
+    KEYSTORE="$BUILD_DIR/signing/fm.keystore"
+    STORE_PASS="${FM_KEYSTORE_PASSWORD:?FM_KEYSTORE_PASSWORD is required with FM_KEYSTORE_BASE64}"
+    KEY_PASS="${FM_KEY_PASSWORD:-$STORE_PASS}"
+elif [ -n "$KEYSTORE" ]; then
+    [ -f "$KEYSTORE" ] || die "keystore not found: $KEYSTORE"
+    STORE_PASS="${FM_KEYSTORE_PASSWORD:?FM_KEYSTORE_PASSWORD is required with FM_KEYSTORE}"
+    KEY_PASS="${FM_KEY_PASSWORD:-$STORE_PASS}"
+else
+    log "No signing key configured; generating an ephemeral key for this build"
+    STORE_PASS="$(openssl rand -hex 16)"
+    KEY_PASS="$STORE_PASS"
+    KEY_ALIAS="fm"
+    KEYSTORE="$BUILD_DIR/signing/fm.keystore"
+    keytool -genkeypair -keystore "$KEYSTORE" -alias "$KEY_ALIAS" \
+        -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+        -keyalg RSA -keysize 2048 -validity 10000 \
+        -dname "CN=FM7552N, OU=GSI, O=GSI, L=Local, ST=Local, C=CN" >/dev/null 2>&1
+fi
+
+SIGNER_HEX="$(keytool -exportcert -keystore "$KEYSTORE" -storepass "$STORE_PASS" \
+    -alias "$KEY_ALIAS" 2>/dev/null | od -An -tx1 -v | tr -d ' \n')"
+[ -n "$SIGNER_HEX" ] || die "failed to export signing certificate from $KEYSTORE (alias $KEY_ALIAS)"
+
+# ---------------------------------------------------------------------------
+# Fetched third-party source: LineageOS FMRadio at a pinned commit
+# ---------------------------------------------------------------------------
+log "Fetching LineageOS FMRadio @ $FMRADIO_REF"
+git -C "$BUILD_DIR/upstream" init -q
+git -C "$BUILD_DIR/upstream" remote add origin "$FMRADIO_REPO"
+if ! git -C "$BUILD_DIR/upstream" fetch -q --depth 1 origin "$FMRADIO_REF" 2>/dev/null; then
+    log "Direct commit fetch failed; fetching branch $FMRADIO_BRANCH history"
+    git -C "$BUILD_DIR/upstream" fetch -q origin "+refs/heads/$FMRADIO_BRANCH:refs/remotes/origin/$FMRADIO_BRANCH"
+fi
+git -C "$BUILD_DIR/upstream" checkout -q --detach "$FMRADIO_REF"
+git -C "$BUILD_DIR/upstream" apply --check "$ROOT/patches/0001-FMRadio-gsi-fixes.patch" \
+    || die "failed to apply patches/0001-FMRadio-gsi-fixes.patch"
+git -C "$BUILD_DIR/upstream" apply --whitespace=nowarn "$ROOT/patches/0001-FMRadio-gsi-fixes.patch"
+
+# ---------------------------------------------------------------------------
+# APK: resources
+# ---------------------------------------------------------------------------
+log "Compiling resources"
+(
+    cd "$BUILD_DIR/upstream"
+    "$BUILD_TOOLS/aapt2" compile --dir res -o "$BUILD_DIR/compiled_res.zip"
+    "$BUILD_TOOLS/aapt2" link \
+        -o "$BUILD_DIR/resources.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest AndroidManifest.xml \
+        -R "$BUILD_DIR/compiled_res.zip" \
+        --java "$BUILD_DIR/gen" \
+        --min-sdk-version 26 \
+        --target-sdk-version 30 \
+        --auto-add-overlay
+)
+
+# ---------------------------------------------------------------------------
+# APK: compile-time framework stubs + Java sources
+# ---------------------------------------------------------------------------
+log "Compiling framework stubs"
+find "$ROOT/stubs/src" -name '*.java' | LC_ALL=C sort > "$BUILD_DIR/stub-sources.txt"
+javac -encoding UTF-8 -nowarn -source 8 -target 8 \
+    -bootclasspath "$ANDROID_JAR" \
+    -d "$BUILD_DIR/stubclasses" @"$BUILD_DIR/stub-sources.txt"
+(cd "$BUILD_DIR/stubclasses" && jar cf "$BUILD_DIR/stubs.jar" .)
+
+log "Compiling FMRadio sources"
+{
+    find "$BUILD_DIR/upstream/src" -name '*.java'
+    echo "$BUILD_DIR/gen/com/android/fmradio/R.java"
+} | LC_ALL=C sort > "$BUILD_DIR/sources.txt"
+javac -encoding UTF-8 -nowarn -source 8 -target 8 \
+    -bootclasspath "$BUILD_DIR/stubs.jar:$ANDROID_JAR" \
+    -d "$BUILD_DIR/classes" @"$BUILD_DIR/sources.txt"
+
+log "Dexing"
+find "$BUILD_DIR/classes" -name '*.class' | LC_ALL=C sort > "$BUILD_DIR/d8-sources.txt"
+mapfile -t D8_CLASSES < "$BUILD_DIR/d8-sources.txt"
+"$BUILD_TOOLS/d8" --release \
+    --lib "$ANDROID_JAR" \
+    --min-api 26 \
+    --output "$BUILD_DIR/dexout" \
+    "${D8_CLASSES[@]}"
+
+# ---------------------------------------------------------------------------
+# APK: package, align, sign
+# ---------------------------------------------------------------------------
+log "Packaging and signing FMRadio.apk"
+cp "$BUILD_DIR/resources.apk" "$BUILD_DIR/unaligned.apk"
+(cd "$BUILD_DIR/dexout" && zip -q -j "$BUILD_DIR/unaligned.apk" classes.dex)
+"$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
+
+export FM_APKSIGNER_KS_PASS="$STORE_PASS"
+export FM_APKSIGNER_KEY_PASS="$KEY_PASS"
+"$BUILD_TOOLS/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-key-alias "$KEY_ALIAS" \
+    --ks-pass env:FM_APKSIGNER_KS_PASS \
+    --key-pass env:FM_APKSIGNER_KEY_PASS \
+    --v1-signing-enabled true \
+    --v2-signing-enabled true \
+    --out "$BUILD_DIR/FMRadio.apk" \
+    "$BUILD_DIR/aligned.apk"
+unset FM_APKSIGNER_KS_PASS FM_APKSIGNER_KEY_PASS
+
+# ---------------------------------------------------------------------------
+# JNI library
+# ---------------------------------------------------------------------------
+STAGE="$BUILD_DIR/module"
+mkdir -p "$STAGE/system/priv-app/FMRadio/lib/arm64" \
+         "$STAGE/system/etc/permissions" \
+         "$STAGE/system/etc/selinux"
+
+log "Compiling libfmjni.so"
+"$CLANGXX" -shared -fPIC -O2 -std=c++17 -static-libstdc++ \
+    -Wl,-soname,libfmjni.so -Wl,-z,now \
+    -o "$STAGE/system/priv-app/FMRadio/lib/arm64/libfmjni.so" \
+    "$ROOT/src/jni/libfmjni.cpp" \
+    -llog
+
+# ---------------------------------------------------------------------------
+# Stage the Magisk module
+# ---------------------------------------------------------------------------
+log "Staging Magisk module"
+cp "$BUILD_DIR/FMRadio.apk" "$STAGE/system/priv-app/FMRadio/FMRadio.apk"
+cp "$BUILD_DIR/upstream/privapp_whitelist_com.android.fmradio.xml" \
+   "$STAGE/system/etc/permissions/privapp-permissions-com.android.fmradio.xml"
+cp "$ROOT/module/module.prop" "$STAGE/module.prop"
+cp "$ROOT/module/service.sh" "$STAGE/service.sh"
+sed "s/@FM_SIGNER_HEX@/$SIGNER_HEX/" "$ROOT/module/customize.sh.in" > "$STAGE/customize.sh"
+chmod 0755 "$STAGE/service.sh" "$STAGE/customize.sh"
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+rm -f "$DIST_DIR/fm7552n-gsi.zip" "$DIST_DIR/FMRadio.apk" "$DIST_DIR/libfmjni.so" "$DIST_DIR/SHA256SUMS"
+(
+    cd "$STAGE"
+    zip -q -r -X "$DIST_DIR/fm7552n-gsi.zip" module.prop service.sh customize.sh system
+)
+cp "$BUILD_DIR/FMRadio.apk" "$DIST_DIR/FMRadio.apk"
+cp "$STAGE/system/priv-app/FMRadio/lib/arm64/libfmjni.so" "$DIST_DIR/libfmjni.so"
+(
+    cd "$DIST_DIR"
+    sha256sum fm7552n-gsi.zip FMRadio.apk libfmjni.so > SHA256SUMS
+)
+
+log "Done. Outputs in $DIST_DIR:"
+ls -l "$DIST_DIR"
+cat "$DIST_DIR/SHA256SUMS"

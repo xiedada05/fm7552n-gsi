@@ -1,0 +1,14 @@
+ZTE 7552N FMRadio for LineageOS GSI
+Copyright 2026 The fm7552n-gsi contributors
+
+This product includes software developed by The LineageOS Project and
+The Android Open Source Project, licensed under the Apache License 2.0.
+
+The LineageOS FMRadio application source is not stored in this repository.
+The build pipeline fetches it at build time from:
+  https://github.com/LineageOS/android_packages_apps_FMRadio
+and applies the patches in patches/.
+
+The files under stubs/ are minimal compile-time stubs written for this
+project that describe hidden Android framework APIs. They are never packaged
+into the APK.

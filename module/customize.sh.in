@@ -1,0 +1,36 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs inside the Magisk installer.
+#
+# The module has to map our APK signing certificate to seinfo=platform in
+# /system/etc/selinux/plat_mac_permissions.xml so the app can run as
+# system_app (UID 1000, sharedUserId android.uid.system). That file is
+# ROM-specific, so this repository does not ship a copy of it. Instead we
+# read the device's own copy and append one <signer> entry that matches the
+# certificate the APK was signed with for this build.
+#
+# @FM_SIGNER_HEX@ is replaced by scripts/build.sh with the hex-encoded DER
+# certificate of the signing key.
+
+FM_SIGNER_HEX="@FM_SIGNER_HEX@"
+BASE="/system/etc/selinux/plat_mac_permissions.xml"
+OUT="$MODPATH/system/etc/selinux/plat_mac_permissions.xml"
+
+if [ -z "$FM_SIGNER_HEX" ] || [ "$FM_SIGNER_HEX" = "@FM_SIGNER_HEX@" ]; then
+    abort "! Missing signing certificate in customize.sh"
+fi
+if [ ! -f "$BASE" ]; then
+    abort "! $BASE not found"
+fi
+
+mkdir -p "$MODPATH/system/etc/selinux"
+ENTRY="<signer signature=\"$FM_SIGNER_HEX\"><seinfo value=\"platform\"/></signer>"
+
+# Remove any previous copy of our entry (e.g. when upgrading an installed
+# module, $BASE is the currently mounted overlay) and insert it before the
+# closing </policy> tag.
+sed -e "s#$ENTRY##g" -e "s#</policy>#$ENTRY</policy>#" "$BASE" > "$OUT" || \
+    abort "! Failed to generate plat_mac_permissions.xml"
+
+ui_print "- Mapped FMRadio signing key to seinfo=platform"
