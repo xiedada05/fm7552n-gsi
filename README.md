@@ -3,7 +3,7 @@
 在 **ZTE 7552N**（P720S20 / changxing60，紫光展锐 UMS9620 / T760）的 **LineageOS GSI 22.2（Android 15）** 上，通过 Magisk 模块 + CorePatch 让 LineageOS `FMRadio` 工作，**不修改内核、vendor、odm、vendor_dlkm，也不构建 ROM**。
 
 - App：LineageOS FMRadio（`lineage-22.2`，固定上游 commit）+ 少量补丁
-- 后端：自写 `libfmjni.so`，直接通过 `/dev/fm` ioctl 驱动展锐 Marlin3 FM（chip ID `0x2341`）
+- 后端：自写 Rust 版 `libfmjni.so`（`rust/`），直接通过 `/dev/fm` ioctl 驱动展锐 Marlin3 FM（chip ID `0x2341`）
 - 附赠：独立 3.5mm 耳机插孔检测修复模块 `fm7552n-3.5mm-jack.zip`，启用 GSI 的 `devinputjack` overlay，让系统识别 `sprdphone-sc2730 Headset Jack` 的 input switch 事件（详见 **[JACK-DETECTION.md](JACK-DETECTION.md)**）
 - 二进制与上游源码**不放进仓库**：APK、JNI、两个模块 zip 全部由 GitHub Actions 流水线从本仓库源码和固定上游 commit 构建；`plat_mac_permissions.xml` 覆盖文件在模块安装时由手机自身的文件生成
 
@@ -19,16 +19,17 @@
 
 代码已实现但未充分验证：
 
-- RDS（PS / RadioText / AF）
+- RDS（PS / RadioText / AF）：JNI 侧 `fm_rds_data` 结构体已按 `fm_sipc2/fmdrv.h` 修正为 688 字节（编译期断言；旧 C++ 实现把 `rds_group_cnt` 写成 `unsigned long`，导致 `readRds()` 恒返回 0），仍需在真实 RDS 电台环境复测
 
 暂为存根或未实现：
 
-- `setStereoMono`、`readCapArray`、`emsetth`、desense、工程模式命令
+- `setStereoMono`（驱动中 0/1/2 取值编码未确认）、`readCapArray`、`emsetth`、desense、工程模式命令
 
 ## 仓库结构
 
 ```
-src/jni/libfmjni.cpp    自定义 Marlin3 JNI 实现
+rust/                   自定义 Marlin3 JNI 实现（Rust crate，产出 libfmjni.so）
+src/jni/libfmjni.cpp    早期 C++ 实现（保留作参考，scripts/build.sh 不再编译）
 patches/                对 LineageOS FMRadio 的补丁（构图/停止残留音修复）
 stubs/                  仅编译期使用的隐藏 API 源码存根（不打包进 APK）
 module/                 FM Magisk 模块模板：module.prop、service.sh、customize.sh.in
@@ -78,7 +79,7 @@ FM 模块内容：
 
 ### 本地构建（Linux）
 
-需要 JDK 17、Android SDK（platform `android-35`、build-tools `35.0.0`、NDK `26.1.10909125`）以及 `git zip base64 od openssl`：
+需要 JDK 17、Android SDK（platform `android-35`、build-tools `35.0.0`、NDK `26.1.10909125`）、Rust 工具链（`rustup target add aarch64-linux-android`）以及 `git zip base64 od openssl`：
 
 ```sh
 export ANDROID_SDK_ROOT=/path/to/android-sdk
@@ -91,7 +92,7 @@ bash scripts/build.sh
 
 1. 从 `LineageOS/android_packages_apps_FMRadio` 拉取固定 commit `2aff74f96daa9461281534329d75234ba2418a69`，应用 `patches/`
 2. 用 `aapt2` 编译资源，用本仓库 `stubs/` + 公开 `android.jar` 编译 Java 源码，`d8` 生成 dex，`zipalign` + `apksigner` 签名
-3. 用 NDK 编译 `libfmjni.so`
+3. 用 Rust 交叉编译 `rust/`（`cargo build --release --target aarch64-linux-android`，NDK clang 作为链接器）生成 `libfmjni.so`
 4. 将 APK、JNI、权限白名单、模块脚本组装成 FM 模块 zip，并把签名证书写入 `customize.sh`
 5. 将 `jack-module/` 的 `module.prop` + `system.prop` 打包为 3.5mm 耳机检测模块 zip
 

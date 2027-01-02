@@ -5,6 +5,9 @@
 #
 # Inputs (environment variables):
 #   ANDROID_SDK_ROOT / ANDROID_HOME   Android SDK root (required)
+#   Rust toolchain (cargo + aarch64-linux-android target) for libfmjni.so
+#   (rustup target add aarch64-linux-android); CARGO selects the cargo binary.
+#   ANDROID_API                     Android platform / NDK API level (default 35)
 #   ANDROID_NDK_HOME                  NDK root (default: $SDK/ndk/26.1.10909125)
 #   BUILD_DIR                         scratch dir (default: <repo>/build)
 #   DIST_DIR                          output dir (default: <repo>/dist)
@@ -45,20 +48,46 @@ BUILD_TOOLS="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
 NDK_HOME="${ANDROID_NDK_HOME:-$SDK_ROOT/ndk/$NDK_VERSION}"
 
 [ -f "$ANDROID_JAR" ] || die "missing $ANDROID_JAR"
-for t in aapt2 d8 zipalign apksigner; do
-    [ -e "$BUILD_TOOLS/$t" ] || die "missing $BUILD_TOOLS/$t"
-done
+# build-tools executables are extension-less on Linux and .exe/.bat on Windows
+bt_tool() {
+    for cand in "$BUILD_TOOLS/$1" "$BUILD_TOOLS/$1.exe" "$BUILD_TOOLS/$1.bat"; do
+        if [ -e "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
+    done
+    return 1
+}
+AAPT2="$(bt_tool aapt2 || true)"
+D8="$(bt_tool d8 || true)"
+ZIPALIGN="$(bt_tool zipalign || true)"
+APKSIGNER="$(bt_tool apksigner || true)"
+[ -n "$AAPT2" ] || die "missing aapt2 in $BUILD_TOOLS"
+[ -n "$D8" ] || die "missing d8 in $BUILD_TOOLS"
+[ -n "$ZIPALIGN" ] || die "missing zipalign in $BUILD_TOOLS"
+[ -n "$APKSIGNER" ] || die "missing apksigner in $BUILD_TOOLS"
+# MSYS/Git Bash paths are not understood by JVM tools that read response files
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+}
+join_paths() {
+    if command -v cygpath >/dev/null 2>&1; then
+        local out="" p
+        for p in "$@"; do
+            out="${out:+$out;}$(cygpath -w "$p")"
+        done
+        printf '%s\n' "$out"
+    else
+        local IFS=:
+        printf '%s\n' "$*"
+    fi
+}
 [ -d "$NDK_HOME" ] || die "missing NDK at $NDK_HOME (set ANDROID_NDK_HOME)"
 
-CLANGXX="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
-if [ ! -x "$CLANGXX" ]; then
-    CLANGXX="$(find "$NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 \
-        -name 'aarch64-linux-android26-clang++' -print -quit 2>/dev/null || true)"
-fi
-[ -n "${CLANGXX:-}" ] && [ -x "$CLANGXX" ] || die "aarch64-linux-android26-clang++ not found in $NDK_HOME"
+CLANGXX="$(find "$NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 \
+    \( -name 'aarch64-linux-android26-clang++' -o -name 'aarch64-linux-android26-clang++.cmd' \) \
+    -print -quit 2>/dev/null || true)"
+[ -n "${CLANGXX:-}" ] && [ -f "$CLANGXX" ] || die "aarch64-linux-android26-clang++ not found in $NDK_HOME"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
-rm -rf "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing,module,jack-module}
+rm -rf "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing,module,jack-module,cargo}
 mkdir -p "$BUILD_DIR"/{gen,classes,stubclasses,dexout,upstream,signing}
 
 # ---------------------------------------------------------------------------
@@ -113,8 +142,8 @@ git -C "$BUILD_DIR/upstream" apply --whitespace=nowarn "$ROOT/patches/0001-FMRad
 log "Compiling resources"
 (
     cd "$BUILD_DIR/upstream"
-    "$BUILD_TOOLS/aapt2" compile --dir res -o "$BUILD_DIR/compiled_res.zip"
-    "$BUILD_TOOLS/aapt2" link \
+    "$AAPT2" compile --dir res -o "$BUILD_DIR/compiled_res.zip"
+    "$AAPT2" link \
         -o "$BUILD_DIR/resources.apk" \
         -I "$ANDROID_JAR" \
         --manifest AndroidManifest.xml \
@@ -129,9 +158,10 @@ log "Compiling resources"
 # APK: compile-time framework stubs + Java sources
 # ---------------------------------------------------------------------------
 log "Compiling framework stubs"
-find "$ROOT/stubs/src" -name '*.java' | LC_ALL=C sort > "$BUILD_DIR/stub-sources.txt"
+find "$ROOT/stubs/src" -name '*.java' | LC_ALL=C sort \
+    | while IFS= read -r f; do native_path "$f"; done > "$BUILD_DIR/stub-sources.txt"
 javac -encoding UTF-8 -nowarn -source 8 -target 8 \
-    -bootclasspath "$ANDROID_JAR" \
+    -bootclasspath "$(join_paths "$ANDROID_JAR")" \
     -d "$BUILD_DIR/stubclasses" @"$BUILD_DIR/stub-sources.txt"
 (cd "$BUILD_DIR/stubclasses" && jar cf "$BUILD_DIR/stubs.jar" .)
 
@@ -139,19 +169,27 @@ log "Compiling FMRadio sources"
 {
     find "$BUILD_DIR/upstream/src" -name '*.java'
     echo "$BUILD_DIR/gen/com/android/fmradio/R.java"
-} | LC_ALL=C sort > "$BUILD_DIR/sources.txt"
+} | LC_ALL=C sort | while IFS= read -r f; do native_path "$f"; done > "$BUILD_DIR/sources.txt"
 javac -encoding UTF-8 -nowarn -source 8 -target 8 \
-    -bootclasspath "$BUILD_DIR/stubs.jar:$ANDROID_JAR" \
+    -bootclasspath "$(join_paths "$BUILD_DIR/stubs.jar" "$ANDROID_JAR")" \
     -d "$BUILD_DIR/classes" @"$BUILD_DIR/sources.txt"
 
 log "Dexing"
-find "$BUILD_DIR/classes" -name '*.class' | LC_ALL=C sort > "$BUILD_DIR/d8-sources.txt"
-mapfile -t D8_CLASSES < "$BUILD_DIR/d8-sources.txt"
-"$BUILD_TOOLS/d8" --release \
-    --lib "$ANDROID_JAR" \
-    --min-api 26 \
-    --output "$BUILD_DIR/dexout" \
-    "${D8_CLASSES[@]}"
+find "$BUILD_DIR/classes" -name '*.class' | LC_ALL=C sort \
+    | while IFS= read -r f; do native_path "$f"; done > "$BUILD_DIR/d8-sources.txt"
+# Pass the (possibly very long) class list through a d8 @argfile to stay
+# below the platform command-line length limit (32 KiB on Windows).
+{
+    echo "--release"
+    echo "--lib"
+    printf '%s\n' "$(native_path "$ANDROID_JAR")"
+    echo "--min-api"
+    echo "26"
+    echo "--output"
+    printf '%s\n' "$(native_path "$BUILD_DIR/dexout")"
+    cat "$BUILD_DIR/d8-sources.txt"
+} > "$BUILD_DIR/d8-args.txt"
+"$D8" @"$(native_path "$BUILD_DIR/d8-args.txt")"
 
 # ---------------------------------------------------------------------------
 # APK: package, align, sign
@@ -159,11 +197,11 @@ mapfile -t D8_CLASSES < "$BUILD_DIR/d8-sources.txt"
 log "Packaging and signing FMRadio.apk"
 cp "$BUILD_DIR/resources.apk" "$BUILD_DIR/unaligned.apk"
 (cd "$BUILD_DIR/dexout" && zip -q -j "$BUILD_DIR/unaligned.apk" classes.dex)
-"$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
+"$ZIPALIGN" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 
 export FM_APKSIGNER_KS_PASS="$STORE_PASS"
 export FM_APKSIGNER_KEY_PASS="$KEY_PASS"
-"$BUILD_TOOLS/apksigner" sign \
+"$APKSIGNER" sign \
     --ks "$KEYSTORE" \
     --ks-key-alias "$KEY_ALIAS" \
     --ks-pass env:FM_APKSIGNER_KS_PASS \
@@ -182,12 +220,29 @@ mkdir -p "$STAGE/system/priv-app/FMRadio/lib/arm64" \
          "$STAGE/system/etc/permissions" \
          "$STAGE/system/etc/selinux"
 
-log "Compiling libfmjni.so"
-"$CLANGXX" -shared -fPIC -O2 -std=c++17 -static-libstdc++ \
-    -Wl,-soname,libfmjni.so -Wl,-z,now \
-    -o "$STAGE/system/priv-app/FMRadio/lib/arm64/libfmjni.so" \
-    "$ROOT/src/jni/libfmjni.cpp" \
-    -llog
+log "Building libfmjni.so (Rust)"
+CARGO="${CARGO:-cargo}"
+command -v "$CARGO" >/dev/null 2>&1 \
+    || die "missing cargo; install rustup and run: rustup target add aarch64-linux-android"
+# On Windows NDK ships an extension-less POSIX wrapper next to the .cmd one;
+# Rust must exec the real Windows launcher.
+[ -f "$CLANGXX.cmd" ] && CLANGXX="$CLANGXX.cmd"
+case "$CLANGXX" in
+    *++.cmd) CLANG_CC="${CLANGXX%++.cmd}.cmd" ;;
+    *++)     CLANG_CC="${CLANGXX%++}" ;;
+    *)       CLANG_CC="$CLANGXX" ;;
+esac
+[ -f "$CLANG_CC" ] || die "aarch64-linux-android26-clang not found next to $CLANGXX"
+
+# Cargo uses the NDK clang as linker; the crate itself is in rust/.
+CARGO_TARGET_DIR="$BUILD_DIR/cargo" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_CC" \
+RUSTFLAGS="-C link-arg=-Wl,-soname,libfmjni.so -C link-arg=-Wl,-z,now" \
+    "$CARGO" build --release --locked --target aarch64-linux-android \
+    --manifest-path "$ROOT/rust/Cargo.toml"
+
+cp "$BUILD_DIR/cargo/aarch64-linux-android/release/libfmjni.so" \
+   "$STAGE/system/priv-app/FMRadio/lib/arm64/libfmjni.so"
 
 # ---------------------------------------------------------------------------
 # Stage the Magisk module
@@ -198,7 +253,11 @@ cp "$BUILD_DIR/upstream/privapp_whitelist_com.android.fmradio.xml" \
    "$STAGE/system/etc/permissions/privapp-permissions-com.android.fmradio.xml"
 cp "$ROOT/module/module.prop" "$STAGE/module.prop"
 cp "$ROOT/module/service.sh" "$STAGE/service.sh"
-sed "s/@FM_SIGNER_HEX@/$SIGNER_HEX/" "$ROOT/module/customize.sh.in" > "$STAGE/customize.sh"
+# Only substitute the assignment line: the template also uses the literal
+# "@FM_SIGNER_HEX@" as an "unrendered" sentinel in its sanity check, which
+# must stay as-is.
+sed "s|^FM_SIGNER_HEX=\"@FM_SIGNER_HEX@\"\$|FM_SIGNER_HEX=\"$SIGNER_HEX\"|" \
+    "$ROOT/module/customize.sh.in" > "$STAGE/customize.sh"
 chmod 0755 "$STAGE/service.sh" "$STAGE/customize.sh"
 
 # Companion module: enable the GSI devinputjack overlay so the 3.5mm

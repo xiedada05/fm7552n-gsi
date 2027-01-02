@@ -1,6 +1,7 @@
 # Build outputs (created by scripts/build.sh / GitHub Actions)
 /build/
 /dist/
+/rust/target/
 *.keystore
 *.jks
 

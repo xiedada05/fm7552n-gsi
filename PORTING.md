@@ -58,7 +58,7 @@ FMRadio.apk (LineageOS FMRadio lineage-22.2 + 补丁)
    │  Java: FmMainActivity / FmService / FmNative
    │  音频：FmService 内 AudioRecord(RADIO_TUNER) → AudioTrack 渲染线程
    ▼ JNI
-libfmjni.so (本仓库 src/jni/libfmjni.cpp，26 个 native 方法)
+libfmjni.so (本仓库 rust/，Rust 实现的 26 个 native 方法)
    │  open/ioctl/read /dev/fm (magic 0xf5)
    │  AudioSystem.setParameters("handleFm=...;fm_record=...;FM_mute=...")
    ▼
@@ -96,6 +96,8 @@ sprd_fm.ko (stock) → Marlin3 FM 芯片
 ## 5. 自定义 JNI：`libfmjni.so`
 
 `FmNative.java` 声明了 26 个 native 方法，`JNI_OnLoad` 逐个调用 `RegisterNatives`，缺失的方法只告警不致命，因此同一份库也能兼容 16 个方法的老版本 FMRadio。
+
+> 实现已改为 Rust（`rust/src/lib.rs`，产出同名 `libfmjni.so`；旧 C++ 版 `src/jni/libfmjni.cpp` 保留作参考，不再参与构建）。对照 UMS9230 同源驱动 `kernel5.4/wcn/fm/driver/fm_sipc2` 后，新实现修正了以下 ABI 细节：`fm_rds_data` 中的 `rds_group_cnt` 为 `unsigned int`（arm64 下 `sizeof=688`，旧实现误用 `unsigned long` 导致 `readRds()` 恒返回 0，现加编译期断言）；ioctl 参数按驱动实际读取的宽度传 1 字节；`readRdsBler` 改用已实现的 `GET_CUR_BLER (0x4C)`；`switchAntenna` 不再发 `ANA_SWITCH`（`fm_sipc2` 把它路由到 DT `sprd,lna_gpio`，本机无该属性，会操作 GPIO 0），改为无害的成功空操作。
 
 ### 5.1 关键常量
 
@@ -282,7 +284,7 @@ sprd_fm.ko (stock) → Marlin3 FM 芯片
    - 用这套存根编出的 `classes.dex` 与之前用设备提取 framework jar 编出的 `classes.dex` 的 SHA-256 完全一致（`BEEDDC00D937787BB2487299F8B3D22A50531E10537ED84DC8FF58FB9DC51FF0`），说明常量与签名精确匹配。
 5. **dex**：`d8 --release --lib android.jar --min-api 26`。
 6. **打包签名**：`zip` 加入 `classes.dex` → `zipalign -f 4` → `apksigner`（v1+v2）。
-7. **JNI**：NDK r26b 的 `aarch64-linux-android26-clang++ -shared -fPIC -O2 -std=c++17 -static-libstdc++ -Wl,-soname,libfmjni.so -Wl,-z,now ... -llog`。
+7. **JNI**：`cargo build --release --target aarch64-linux-android`（`rust/Cargo.toml`），以 NDK 的 `aarch64-linux-android26-clang` 作链接器，`RUSTFLAGS="-C link-arg=-Wl,-soname,libfmjni.so -C link-arg=-Wl,-z,now"`；产物 `libfmjni.so`（`panic=abort`、`opt-level=z`、LTO、strip）。
 8. **模块组装**：复制 APK、so、上游 `privapp_whitelist_com.android.fmradio.xml`、`module.prop`、`service.sh`，渲染 `customize.sh`，打包 zip 到 `dist/` 并生成 `SHA256SUMS`。
 
 GitHub Actions：push/PR 构建并上传 artifact；`v*` tag 发布 Release。
@@ -330,26 +332,14 @@ adb push fmtest /data/local/tmp/ && adb shell 'chmod 755 /data/local/tmp/fmtest 
 如果把 FMRadio 直接编进 ROM，可以完全去掉 CorePatch、Magisk 和 `plat_mac_permissions.xml` 绕过：
 
 1. **App**：把本仓库的 `patches/0001-FMRadio-gsi-fixes.patch` 应用到 `packages/apps/FMRadio`（lineage-22.2）。若 ROM 已带 AndroidX，可保留 `CardView`；否则也用补丁里的 `FrameLayout` 版本。`Android.bp` 原本就是 `certificate: "platform"`、`privileged: true`、`platform_apis: true`，平台签名后自然以 system_app 运行。
-2. **JNI**：用本仓库的 `src/jni/libfmjni.cpp` 替换原 `jni/fmr` 默认实现（或在 `jni/Android.bp` 中让 `libfmjni` 只编译这一份源码）：
-
-   ```bp
-   cc_library_shared {
-       name: "libfmjni",
-       srcs: ["libfmjni.cpp"],
-       header_libs: ["jni_headers"],
-       shared_libs: ["liblog"],
-       cflags: ["-Wall", "-Werror"],
-   }
-   ```
-
-   FMRadio 的 `jni_libs: ["libfmjni"]` 保持不变。注意平台构建下 `jni.h` 来自 `jni_headers`。
+2. **JNI**：使用本仓库 `rust/` 编译出的 `libfmjni.so`（`cargo build --release --target aarch64-linux-android`，链接器指向 NDK clang），作为 prebuilt 放进 FMRadio（`jni_libs: ["libfmjni"]` 保持不变），或直接替换原 `jni/fmr` 默认实现。平台构建下如需源码编译，可由 Soong 调 cargo 生成或直接引用 prebuilt `.so`。
 3. **权限白名单**：把上游 `privapp_whitelist_com.android.fmradio.xml` 安装为 `/system/etc/permissions/privapp-permissions-com.android.fmradio.xml`（SDK 35 强制要求）。
 4. **/dev/fm 权限**：ROM 的 ueventd/init 规则里把 `/dev/fm` 设为 `0666`，或让 system_app 所属组可读写；stock vendor 的 `/vendor/etc/ueventd.rc` 是 `media:media 0660`，否则 App 打不开节点。
 5. **SELinux**：确认 vendor 策略允许 `system_app` 访问 `fm_device`（stock 7552N 已允许）。平台签名后不需要改 `plat_mac_permissions.xml`。
 6. **音频 HAL 参数**：JNI 依赖展锐音频 HAL 的 `handleFm`、`fm_record`、`FM_mute`、`AudioFmPreStop` 参数；若换 ROM 的音频 HAL 不同，需要适配 `setAudioParameters()` 的参数串。
 7. **天线与 3.5mm 检测**：确保 `ro.vendor.builtin_fm_antenna_support` 不为 `1`（本机无内置天线），FmUtils 会要求插入耳机；同时必须在 ROM 中启用 input switch 耳机检测——在设备/产品 overlay 中设置 `android:bool/config_useDevInputEventForAudioJack=true`（或保留 PHH GSI 的 `devinputjack` overlay 并在首次开机设置 `persist.sys.overlay.devinputjack=true`）。否则即使内核 HDST9620 能检测耳机，`AudioManager.isWiredHeadsetOn()` 仍为 false，FMRadio 无法上电。详见 [JACK-DETECTION.md](JACK-DETECTION.md)。
-8. **板级配置**：保留 `/odm/firmware/fm_board_config.ini`；默认 `Seek_ch_th=2400` 即可，无需为搜台数量盲目降低阈值，先确认 `libfmjni.cpp` 中每次 seek 之间的等待时间。
-9. **RDS / 立体声控制**：如需在 ROM 中补齐 RDS 与立体声控制，可基于 `libfmjni.cpp` 的 `fm_rds_data` 结构继续实现，并用 `tools/` 里的测试程序在真实 RDS 电台环境验证。
+8. **板级配置**：保留 `/odm/firmware/fm_board_config.ini`；默认 `Seek_ch_th=2400` 即可，无需为搜台数量盲目降低阈值，先确认 `rust/src/lib.rs` 中每次 seek 之间的等待时间（`SCAN_INTER_STATION_MS`）。
+9. **RDS / 立体声控制**：如需在 ROM 中补齐 RDS 与立体声控制，可基于 `rust/src/lib.rs` 的 `FmRdsData` 结构继续实现，并用 `tools/` 里的测试程序在真实 RDS 电台环境验证。
 
 ## 12. 参考
 
